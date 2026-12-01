@@ -1,13 +1,14 @@
 // ============================================================
 // CameraRollPicker.m
 // UNIVERSAL BUILD + PREVIEW OVERLAY + MULTI-PATH CAPTURE SWAP
-// + PHOTO DELEGATE PROXY + PIXEL PROBES + METHOD DUMP
+// + PHOTO DELEGATE PROXY + PIXEL PROBES + RECORDING FILE SWAP
 //
-// Adds runtime method dumping for Persona2.SelfieVisionHandler so
-// we can identify the app-specific selector that stores the final
-// saved image. Every AVFoundation path already returns the picked
-// image (confirmed by pixel-buffer probes); the remaining issue is
-// the app's own internal frame store, which must be hooked by name.
+// Adds a hook on Persona2.SelfieVisionHandler
+// captureOutput:didFinishRecordingToOutputFileAtURL:fromConnections:error:
+// that overwrites the recorded selfie file with the picked image
+// before forwarding to the original implementation.
+// Also adds the same hook on Persona2.NewSelfieVisionHandler in case
+// the app uses the newer handler in some flows.
 //
 // Compile: clang -arch arm64 -arch arm64e -shared -o CameraRollPicker.dylib \
 //   CameraRollPicker.m -framework Foundation -framework UIKit \
@@ -99,6 +100,10 @@ static id gActivePickerDelegate = nil;
 static UIImage *gLastPickedImage = nil;
 static UIImage *gCaptureReplacement = nil;
 static NSMutableArray *gPhotoProxies = nil;
+
+// Original implementations for recording-file swap
+static void (*gOrigDidFinishRecording_Selfie)(id, SEL, AVCaptureFileOutput *, NSURL *, NSArray *, NSError *) = NULL;
+static void (*gOrigDidFinishRecording_NewSelfie)(id, SEL, AVCaptureFileOutput *, NSURL *, NSArray *, NSError *) = NULL;
 
 // ============================================================
 // Top-most view controller
@@ -240,20 +245,6 @@ static CMSampleBufferRef CRSampleBufferFromImage(UIImage *image) {
     return sbuf;
 }
 
-static void CRLogPixelBufferFirst4(CVPixelBufferRef px, const char *tag) {
-    if (!px) { CRLog(@"%s pixelBuffer=NULL", tag); return; }
-    CVPixelBufferLockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
-    uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(px);
-    if (base) {
-        CRLog(@"%s pixelBuffer first4=%02x%02x%02x%02x dims=%zux%zu",
-              tag, base[0], base[1], base[2], base[3],
-              CVPixelBufferGetWidth(px), CVPixelBufferGetHeight(px));
-    } else {
-        CRLog(@"%s pixelBuffer base=NULL", tag);
-    }
-    CVPixelBufferUnlockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
-}
-
 // ============================================================
 // Video pipeline proxy
 // ============================================================
@@ -269,8 +260,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (rep) {
         CMSampleBufferRef fake = CRSampleBufferFromImage(rep);
         if (fake) {
-            CVPixelBufferRef px = CMSampleBufferGetImageBuffer(fake);
-            CRLogPixelBufferFirst4(px, "PROXY forwarding (replaced)");
             if ([self.original respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
                 [self.original captureOutput:output
                         didOutputSampleBuffer:fake
@@ -280,8 +269,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             return;
         }
     }
-    CVPixelBufferRef px = CMSampleBufferGetImageBuffer(sampleBuffer);
-    CRLogPixelBufferFirst4(px, "PROXY forwarding (real)");
     if ([self.original respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
         [self.original captureOutput:output
                 didOutputSampleBuffer:sampleBuffer
@@ -316,11 +303,6 @@ static CRVideoProxy *gVideoProxy = nil;
 didFinishProcessingPhoto:(AVCapturePhoto *)photo
                 error:(NSError *)error {
     CRLog(@"PHOTO delegate didFinishProcessingPhoto photo=%p error=%@", photo, error);
-    CVPixelBufferRef px = NULL;
-    if ([photo respondsToSelector:@selector(pixelBuffer)]) {
-        px = [photo pixelBuffer];
-        CRLogPixelBufferFirst4(px, "PHOTO pixelBuffer");
-    }
     if ([self.original respondsToSelector:@selector(captureOutput:didFinishProcessingPhoto:error:)]) {
         [self.original captureOutput:output didFinishProcessingPhoto:photo error:error];
     }
@@ -340,8 +322,6 @@ previewPhotoSampleBuffer:(CMSampleBufferRef)previewPhotoSampleBuffer
       bracketSettings:(AVCaptureBracketedStillImageSettings *)bracketSettings
                 error:(NSError *)error {
     CRLog(@"PHOTO delegate didFinishProcessingPhotoSampleBuffer");
-    CVPixelBufferRef px = photoSampleBuffer ? CMSampleBufferGetImageBuffer(photoSampleBuffer) : NULL;
-    CRLogPixelBufferFirst4(px, "PHOTO sampleBuffer");
     if ([self.original respondsToSelector:@selector(captureOutput:didFinishProcessingPhotoSampleBuffer:previewPhotoSampleBuffer:resolvedSettings:bracketSettings:error:)]) {
         [self.original captureOutput:output
     didFinishProcessingPhotoSampleBuffer:photoSampleBuffer
@@ -553,6 +533,75 @@ static void installFloatingButton(void) {
 @end
 
 // ============================================================
+// HOOK: recording-file swap on Persona2.SelfieVisionHandler
+// ============================================================
+static void CRDidFinishRecording_Selfie(id self, SEL _cmd, AVCaptureFileOutput *output,
+                                       NSURL *outputFileURL, NSArray *connections, NSError *error) {
+    UIImage *rep = gCaptureReplacement;
+    if (rep && outputFileURL && [outputFileURL isFileURL]) {
+        NSData *jpg = UIImageJPEGRepresentation(rep, 0.92);
+        if (jpg) {
+            NSError *writeErr = nil;
+            BOOL ok = [jpg writeToURL:outputFileURL options:NSDataWritingAtomic error:&writeErr];
+            CRLog(@"RECORDING(Selfie) swapped file at %@ ok=%d err=%@", outputFileURL.path, ok, writeErr);
+        }
+    }
+    if (gOrigDidFinishRecording_Selfie) {
+        gOrigDidFinishRecording_Selfie(self, _cmd, output, outputFileURL, connections, error);
+    }
+}
+
+static void CRDidFinishRecording_NewSelfie(id self, SEL _cmd, AVCaptureFileOutput *output,
+                                          NSURL *outputFileURL, NSArray *connections, NSError *error) {
+    UIImage *rep = gCaptureReplacement;
+    if (rep && outputFileURL && [outputFileURL isFileURL]) {
+        NSData *jpg = UIImageJPEGRepresentation(rep, 0.92);
+        if (jpg) {
+            NSError *writeErr = nil;
+            BOOL ok = [jpg writeToURL:outputFileURL options:NSDataWritingAtomic error:&writeErr];
+            CRLog(@"RECORDING(NewSelfie) swapped file at %@ ok=%d err=%@", outputFileURL.path, ok, writeErr);
+        }
+    }
+    if (gOrigDidFinishRecording_NewSelfie) {
+        gOrigDidFinishRecording_NewSelfie(self, _cmd, output, outputFileURL, connections, error);
+    }
+}
+
+__attribute__((constructor)) static void hookRecordingDelegate(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        SEL sel = @selector(captureOutput:didFinishRecordingToOutputFileAtURL:fromConnections:error:);
+
+        Class c1 = NSClassFromString(@"Persona2.SelfieVisionHandler");
+        if (c1) {
+            Method m = class_getInstanceMethod(c1, sel);
+            if (m) {
+                gOrigDidFinishRecording_Selfie = (void (*)(id, SEL, AVCaptureFileOutput *, NSURL *, NSArray *, NSError *))method_getImplementation(m);
+                method_setImplementation(m, (IMP)CRDidFinishRecording_Selfie);
+                CRLog(@"RECORDING(Selfie) hook installed");
+            } else {
+                CRLog(@"RECORDING(Selfie) selector not found");
+            }
+        } else {
+            CRLog(@"RECORDING(Selfie) class not loaded");
+        }
+
+        Class c2 = NSClassFromString(@"Persona2.NewSelfieVisionHandler");
+        if (c2) {
+            Method m = class_getInstanceMethod(c2, sel);
+            if (m) {
+                gOrigDidFinishRecording_NewSelfie = (void (*)(id, SEL, AVCaptureFileOutput *, NSURL *, NSArray *, NSError *))method_getImplementation(m);
+                method_setImplementation(m, (IMP)CRDidFinishRecording_NewSelfie);
+                CRLog(@"RECORDING(NewSelfie) hook installed");
+            } else {
+                CRLog(@"RECORDING(NewSelfie) selector not found");
+            }
+        } else {
+            CRLog(@"RECORDING(NewSelfie) class not loaded");
+        }
+    });
+}
+
+// ============================================================
 // HOOK A: UIImagePickerController
 // ============================================================
 @interface UIViewController (CameraRollHook)
@@ -580,7 +629,7 @@ static void installFloatingButton(void) {
 @end
 
 // ============================================================
-// HOOK B: AVCapturePhotoOutput – wraps delegate in proxy
+// HOOK B: AVCapturePhotoOutput
 // ============================================================
 @interface AVCapturePhotoOutput (CameraRollHook)
 @end
@@ -753,61 +802,10 @@ static void installFloatingButton(void) {
 @end
 
 // ============================================================
-// METHOD DUMP for Persona2.SelfieVisionHandler and nearby classes
-// ============================================================
-static void CRDumpMethods(Class cls) {
-    if (!cls) return;
-    unsigned int count = 0;
-    Method *methods = class_copyMethodList(cls, &count);
-    CRLog(@"DUMP class %s has %u instance methods", class_getName(cls), count);
-    for (unsigned int i = 0; i < count; i++) {
-        CRLog(@"DUMP METHOD %s %s", class_getName(cls), sel_getName(method_getName(methods[i])));
-    }
-    free(methods);
-    // Also dump class methods
-    Method *cms = class_copyMethodList(object_getClass(cls), &count);
-    CRLog(@"DUMP class %s has %u class methods", class_getName(cls), count);
-    for (unsigned int i = 0; i < count; i++) {
-        CRLog(@"DUMP CLASSMETHOD %s +%s", class_getName(cls), sel_getName(method_getName(cms[i])));
-    }
-    free(cms);
-}
-
-__attribute__((constructor)) static void dumpHandler(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        const char *names[] = {
-            "Persona2.SelfieVisionHandler",
-            "Persona2.PreviewView",
-        };
-        for (int i = 0; i < 2; i++) {
-            Class c = NSClassFromString([NSString stringWithUTF8String:names[i]]);
-            if (c) {
-                CRDumpMethods(c);
-            } else {
-                CRLog(@"DUMP class %s not loaded", names[i]);
-            }
-        }
-        // Enumerate every loaded class prefixed with "Persona2."
-        int numClasses = objc_getClassList(NULL, 0);
-        if (numClasses > 0) {
-            Class *classes = (Class *)malloc(sizeof(Class) * numClasses);
-            numClasses = objc_getClassList(classes, numClasses);
-            for (int i = 0; i < numClasses; i++) {
-                const char *name = class_getName(classes[i]);
-                if (name && strncmp(name, "Persona2.", 9) == 0) {
-                    CRLog(@"DUMP loaded Persona2 class: %s", name);
-                }
-            }
-            free(classes);
-        }
-    });
-}
-
-// ============================================================
 // Entry
 // ============================================================
 __attribute__((constructor)) static void initCameraRollPicker(void) {
-    CRLog(@"=== CameraRollPicker + METHOD DUMP loaded ===");
+    CRLog(@"=== CameraRollPicker + RECORDING SWAP loaded ===");
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             installFloatingButton();
