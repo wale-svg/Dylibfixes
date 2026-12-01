@@ -1,12 +1,13 @@
 // ============================================================
 // CameraRollPicker.m
-// UNIVERSAL BUILD + PREVIEW OVERLAY (FIXED)
+// UNIVERSAL BUILD + PREVIEW OVERLAY + CAPTURE SWAP
 //
-// Fixes the previous compile error: AVCaptureVideoPreviewLayer is
-// a CALayer, not a UIView, so .superview does not exist. The host
-// view is located via the layer's delegate, or by walking the
-// window hierarchy for the view whose layer tree contains the
-// preview layer.
+// Adds AVCapturePhoto.fileDataRepresentation swizzling so that
+// when the app captures a still, the delegate receives the picked
+// image's JPEG bytes instead of the real front-camera frame.
+// The overlay continues to change what the user sees, and the
+// video proxy continues to feed the picked image into the vision
+// pipeline.
 //
 // Compile: clang -arch arm64 -arch arm64e -shared -o CameraRollPicker.dylib \
 //   CameraRollPicker.m -framework Foundation -framework UIKit \
@@ -96,6 +97,7 @@ static UIImageView *gPreviewOverlay = nil;
 static UIButton *gFloatingButton = nil;
 static id gActivePickerDelegate = nil;
 static UIImage *gLastPickedImage = nil;
+static UIImage *gCaptureReplacement = nil;   // <-- used by AVCapturePhoto hook
 
 // ============================================================
 // Top-most view controller
@@ -145,10 +147,8 @@ static UIViewController *topViewController(void) {
 // ============================================================
 static UIView *CRHostViewForPreviewLayer(AVCaptureVideoPreviewLayer *pl) {
     if (!pl) return nil;
-    // Fast path: layer.delegate is usually the hosting UIView
     id d = pl.delegate;
     if ([d isKindOfClass:[UIView class]]) return (UIView *)d;
-    // Slow path: walk the window hierarchy
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)scene).windows) {
@@ -311,6 +311,7 @@ static UIImage *CRResize(UIImage *img, CGSize target) {
 static void deliverImage(UIImage *image) {
     if (!image) return;
     gLastPickedImage = image;
+    gCaptureReplacement = image;
 
     if (gVideoProxy) {
         gVideoProxy.replacement = CRResize(image, CGSizeMake(1178, 1572));
@@ -443,6 +444,35 @@ static void installFloatingButton(void) {
         CRLog(@"PROBE AVCaptureVideoPreviewLayer init session=%@ layer=%@", session, obj);
     }
     return obj;
+}
+@end
+
+// ============================================================
+// HOOK: AVCapturePhoto.fileDataRepresentation – swap captured
+//       still with the picked image's JPEG bytes.
+// ============================================================
+@interface AVCapturePhoto (CRSwap)
+@end
+@implementation AVCapturePhoto (CRSwap)
++ (void)load {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Class cls = [AVCapturePhoto class];
+        Method m1 = class_getInstanceMethod(cls, @selector(fileDataRepresentation));
+        Method m2 = class_getInstanceMethod(cls, @selector(swz_fileDataRepresentation));
+        if (m1 && m2) method_exchangeImplementations(m1, m2);
+    });
+}
+- (NSData *)swz_fileDataRepresentation {
+    UIImage *rep = gCaptureReplacement;
+    if (rep) {
+        NSData *jpg = UIImageJPEGRepresentation(rep, 0.92);
+        if (jpg) {
+            CRLog(@"PHOTO swapped fileDataRepresentation -> %lu bytes", (unsigned long)jpg.length);
+            return jpg;
+        }
+    }
+    return [self swz_fileDataRepresentation];
 }
 @end
 
@@ -642,7 +672,7 @@ static void installFloatingButton(void) {
 // Entry
 // ============================================================
 __attribute__((constructor)) static void initCameraRollPicker(void) {
-    CRLog(@"=== CameraRollPicker UNIVERSAL BUILD + PREVIEW OVERLAY (FIXED) loaded ===");
+    CRLog(@"=== CameraRollPicker UNIVERSAL BUILD + OVERLAY + CAPTURE SWAP loaded ===");
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             installFloatingButton();
