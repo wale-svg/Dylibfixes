@@ -1,16 +1,17 @@
 // ============================================================
 // CameraRollPicker.m
 // UNIVERSAL BUILD + PREVIEW OVERLAY + MULTI-PATH CAPTURE SWAP
-// + PHOTO DELEGATE PROXY
+// + PHOTO DELEGATE PROXY + PIXEL PROBES
 //
-// Adds CRPhotoCaptureProxy that wraps the app-supplied
-// AVCapturePhotoCaptureDelegate so we can log and observe every
-// callback (didFinishProcessingPhoto, didFinishCaptureForResolved
-// Settings, deprecated sample-buffer variant). The delegate is
-// then forwarded to the original, so the app's logic is untouched
-// and the AVCapturePhoto data selectors (fileDataRepresentation,
-// pixelBuffer, CGImageRepresentation, previewPixelBuffer) still
-// return the picked image via the CRSwap category.
+// Adds two diagnostic probes to determine where SelfieVisionHandler
+// actually reads the final image from:
+//   1) CRPhotoCaptureProxy logs the first 4 bytes of AVCapturePhoto
+//      pixelBuffer (via respondsToSelector) before forwarding the
+//      callback to the original delegate.
+//   2) CRVideoProxy logs the first 4 bytes of every forwarded
+//      sample buffer.
+// This lets us verify whether the picked image is reaching the
+// handler through the photo object, the video pipeline, or neither.
 //
 // Compile: clang -arch arm64 -arch arm64e -shared -o CameraRollPicker.dylib \
 //   CameraRollPicker.m -framework Foundation -framework UIKit \
@@ -164,7 +165,7 @@ static UIView *CRHostViewForPreviewLayer(AVCaptureVideoPreviewLayer *pl) {
 
 static void showOverlayWithImage(UIImage *image) {
     if (!image) return;
-    if (!gPreviewLayer) { CRLog(@"OVERLAY skipped – no preview layer captured yet"); return; }
+    if (!gPreviewLayer) { CRLog(@"OVERLAY skipped – no preview layer"); return; }
     dispatch_async(dispatch_get_main_queue(), ^{
         UIView *host = CRHostViewForPreviewLayer(gPreviewLayer);
         if (!host) { CRLog(@"OVERLAY skipped – no host view"); return; }
@@ -195,7 +196,7 @@ static void hideOverlay(void) {
 }
 
 // ============================================================
-// Sample-buffer / pixel-buffer factories
+// Pixel / sample buffer factories
 // ============================================================
 static CVPixelBufferRef CRPixelBufferFromImage(UIImage *image) {
     if (!image || !image.CGImage) return NULL;
@@ -243,8 +244,22 @@ static CMSampleBufferRef CRSampleBufferFromImage(UIImage *image) {
     return sbuf;
 }
 
+static void CRLogPixelBufferFirst4(CVPixelBufferRef px, const char *tag) {
+    if (!px) { CRLog(@"%s pixelBuffer=NULL", tag); return; }
+    CVPixelBufferLockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
+    uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(px);
+    if (base) {
+        CRLog(@"%s pixelBuffer first4=%02x%02x%02x%02x dims=%zux%zu",
+              tag, base[0], base[1], base[2], base[3],
+              CVPixelBufferGetWidth(px), CVPixelBufferGetHeight(px));
+    } else {
+        CRLog(@"%s pixelBuffer base=NULL", tag);
+    }
+    CVPixelBufferUnlockBaseAddress(px, kCVPixelBufferLock_ReadOnly);
+}
+
 // ============================================================
-// Video pipeline proxy
+// Video pipeline proxy (with probe)
 // ============================================================
 @interface CRVideoProxy : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, weak) id<AVCaptureVideoDataOutputSampleBufferDelegate> original;
@@ -258,6 +273,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (rep) {
         CMSampleBufferRef fake = CRSampleBufferFromImage(rep);
         if (fake) {
+            CVPixelBufferRef px = CMSampleBufferGetImageBuffer(fake);
+            CRLogPixelBufferFirst4(px, "PROXY forwarding (replaced)");
             if ([self.original respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
                 [self.original captureOutput:output
                         didOutputSampleBuffer:fake
@@ -267,6 +284,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             return;
         }
     }
+    CVPixelBufferRef px = CMSampleBufferGetImageBuffer(sampleBuffer);
+    CRLogPixelBufferFirst4(px, "PROXY forwarding (real)");
     if ([self.original respondsToSelector:@selector(captureOutput:didOutputSampleBuffer:fromConnection:)]) {
         [self.original captureOutput:output
                 didOutputSampleBuffer:sampleBuffer
@@ -284,7 +303,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 static CRVideoProxy *gVideoProxy = nil;
 
 // ============================================================
-// Photo delegate proxy
+// Photo delegate proxy (with probe)
 // ============================================================
 @interface CRPhotoCaptureProxy : NSObject <AVCapturePhotoCaptureDelegate>
 @property (nonatomic, weak) id<AVCapturePhotoCaptureDelegate> original;
@@ -300,7 +319,12 @@ static CRVideoProxy *gVideoProxy = nil;
 - (void)captureOutput:(AVCapturePhotoOutput *)output
 didFinishProcessingPhoto:(AVCapturePhoto *)photo
                 error:(NSError *)error {
-    CRLog(@"PHOTO delegate didFinishProcessingPhoto error=%@", error);
+    CRLog(@"PHOTO delegate didFinishProcessingPhoto photo=%p error=%@", photo, error);
+    CVPixelBufferRef px = NULL;
+    if ([photo respondsToSelector:@selector(pixelBuffer)]) {
+        px = [photo pixelBuffer];
+        CRLogPixelBufferFirst4(px, "PHOTO pixelBuffer");
+    }
     if ([self.original respondsToSelector:@selector(captureOutput:didFinishProcessingPhoto:error:)]) {
         [self.original captureOutput:output didFinishProcessingPhoto:photo error:error];
     }
@@ -320,6 +344,8 @@ previewPhotoSampleBuffer:(CMSampleBufferRef)previewPhotoSampleBuffer
       bracketSettings:(AVCaptureBracketedStillImageSettings *)bracketSettings
                 error:(NSError *)error {
     CRLog(@"PHOTO delegate didFinishProcessingPhotoSampleBuffer");
+    CVPixelBufferRef px = photoSampleBuffer ? CMSampleBufferGetImageBuffer(photoSampleBuffer) : NULL;
+    CRLogPixelBufferFirst4(px, "PHOTO sampleBuffer");
     if ([self.original respondsToSelector:@selector(captureOutput:didFinishProcessingPhotoSampleBuffer:previewPhotoSampleBuffer:resolvedSettings:bracketSettings:error:)]) {
         [self.original captureOutput:output
     didFinishProcessingPhotoSampleBuffer:photoSampleBuffer
@@ -449,7 +475,7 @@ static void installFloatingButton(void) {
 }
 
 // ============================================================
-// PROBE: preview layer tracking
+// PROBE: preview layer
 // ============================================================
 @interface AVCaptureVideoPreviewLayer (CRProbe)
 @end
@@ -558,7 +584,7 @@ static void installFloatingButton(void) {
 @end
 
 // ============================================================
-// HOOK B: AVCapturePhotoOutput – wraps delegate in CRPhotoCaptureProxy
+// HOOK B: AVCapturePhotoOutput – wraps delegate in proxy
 // ============================================================
 @interface AVCapturePhotoOutput (CameraRollHook)
 @end
@@ -734,7 +760,7 @@ static void installFloatingButton(void) {
 // Entry
 // ============================================================
 __attribute__((constructor)) static void initCameraRollPicker(void) {
-    CRLog(@"=== CameraRollPicker MULTI-PATH + PHOTO DELEGATE PROXY loaded ===");
+    CRLog(@"=== CameraRollPicker MULTI-PATH + PHOTO PROXY + PIXEL PROBES loaded ===");
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             installFloatingButton();
