@@ -1,15 +1,15 @@
 // ============================================================
 // CameraRollPicker.m
-// UNIVERSAL BUILD + PROBES
+// UNIVERSAL BUILD + PREVIEW OVERLAY
 //
-// Adds two probes on top of the previous universal build:
-//   Probe 1: AVCaptureVideoPreviewLayer initWithSession:
-//            -> tells you if the on-screen preview is a
-//               preview layer (which delegate substitution
-//               cannot affect).
-//   Probe 2: CRVideoProxy captureOutput: logs every forwarded
-//            frame, its dimensions, and whether a replacement
-//            image is currently armed.
+// Confirmed via log: host app uses a custom AVCaptureSession
+// with AVCaptureVideoDataOutput (delegate Persona2.SelfieVisionHandler)
+// plus an AVCaptureVideoPreviewLayer that renders the visible
+// preview independently of any delegate. Delegate substitution
+// therefore cannot change the on-screen feed; the fix is to
+// overlay a UIImageView above the preview layer with the picked
+// image, while still injecting the picked frame into the vision
+// pipeline through CRVideoProxy.
 //
 // Compile: clang -arch arm64 -arch arm64e -shared -o CameraRollPicker.dylib \
 //   CameraRollPicker.m -framework Foundation -framework UIKit \
@@ -94,6 +94,8 @@ static id gActiveImagePickerDelegate = nil;
 static AVCapturePhotoOutput *gActivePhotoOutput = nil;
 static AVCaptureSession *gActiveSession = nil;
 static AVCaptureVideoDataOutput *gActiveVideoOutput = nil;
+static AVCaptureVideoPreviewLayer *gPreviewLayer = nil;
+static UIImageView *gPreviewOverlay = nil;
 static UIButton *gFloatingButton = nil;
 static id gActivePickerDelegate = nil;
 static UIImage *gLastPickedImage = nil;
@@ -117,6 +119,47 @@ static UIViewController *topViewController(void) {
     UIViewController *vc = keyWindow.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;
+}
+
+// ============================================================
+// Preview overlay helpers
+// ============================================================
+static void showOverlayWithImage(UIImage *image) {
+    if (!image) return;
+    if (!gPreviewLayer) {
+        CRLog(@"OVERLAY skipped – no preview layer captured yet");
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *host = gPreviewLayer.superview;
+        if (!host) {
+            CRLog(@"OVERLAY skipped – preview layer has no superview");
+            return;
+        }
+        if (!gPreviewOverlay) {
+            gPreviewOverlay = [[UIImageView alloc] initWithFrame:gPreviewLayer.bounds];
+            gPreviewOverlay.contentMode = UIViewContentModeScaleAspectFill;
+            gPreviewOverlay.clipsToBounds = YES;
+            gPreviewOverlay.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            gPreviewOverlay.backgroundColor = [UIColor blackColor];
+        }
+        gPreviewOverlay.frame = gPreviewLayer.frame;
+        gPreviewOverlay.image = image;
+        [host insertSubview:gPreviewOverlay aboveSubview:gPreviewLayer];
+        gPreviewOverlay.hidden = NO;
+        CRLog(@"OVERLAY displayed image size=%.0fx%.0f over preview layer",
+              image.size.width, image.size.height);
+    });
+}
+
+static void hideOverlay(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gPreviewOverlay && !gPreviewOverlay.hidden) {
+            gPreviewOverlay.hidden = YES;
+            CRLog(@"OVERLAY hidden");
+        }
+    });
 }
 
 // ============================================================
@@ -168,7 +211,7 @@ static CMSampleBufferRef CRSampleBufferFromImage(UIImage *image) {
 }
 
 // ============================================================
-// Video pipeline proxy with Probe 2 logging
+// Video pipeline proxy
 // ============================================================
 @interface CRVideoProxy : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, weak) id<AVCaptureVideoDataOutputSampleBufferDelegate> original;
@@ -233,11 +276,16 @@ static void deliverImage(UIImage *image) {
     if (!image) return;
     gLastPickedImage = image;
 
+    // Inject into live video pipeline (matches confirmed frame size 1572x1178)
     if (gVideoProxy) {
-        gVideoProxy.replacement = CRResize(image, CGSizeMake(1179, 2556));
-        CRLog(@"PICKER injected image into video pipeline (resized 1179x2556)");
+        gVideoProxy.replacement = CRResize(image, CGSizeMake(1178, 1572));
+        CRLog(@"PICKER injected image into video pipeline (resized 1178x1572)");
     }
 
+    // Show overlay above the preview layer so the user sees the picked image
+    showOverlayWithImage(image);
+
+    // Legacy delegate forwarding
     if (gActiveImagePicker && gActiveImagePickerDelegate &&
         [gActiveImagePickerDelegate respondsToSelector:@selector(imagePickerController:didFinishPickingMediaWithInfo:)]) {
         NSDictionary *info = @{
@@ -249,6 +297,7 @@ static void deliverImage(UIImage *image) {
             didFinishPickingMediaWithInfo:info];
     }
 
+    // Broadcast notifications for any custom consumer
     [[NSNotificationCenter defaultCenter] postNotificationName:@"CameraRollPickerImageSelected" object:image];
     [[NSNotificationCenter defaultCenter] postNotificationName:@"CameraRollPickerReplacementImage" object:image];
 
@@ -263,7 +312,11 @@ static void deliverImage(UIImage *image) {
 @implementation CameraRollOverlayDelegate
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [picker dismissViewControllerAnimated:YES completion:nil];
-    if (results.count == 0) { CRLog(@"PHPicker cancelled"); return; }
+    if (results.count == 0) {
+        CRLog(@"PHPicker cancelled");
+        hideOverlay();
+        return;
+    }
     NSItemProvider *provider = results.firstObject.itemProvider;
     if ([provider canLoadObjectOfClass:[UIImage class]]) {
         [provider loadObjectOfClass:[UIImage class] completionHandler:^(UIImage *img, NSError *err) {
@@ -337,8 +390,7 @@ static void installFloatingButton(void) {
 }
 
 // ============================================================
-// PROBE 1: AVCaptureVideoPreviewLayer – tells you if the
-// on-screen preview bypasses the delegate entirely.
+// PROBE 1: track AVCaptureVideoPreviewLayer instances
 // ============================================================
 @interface AVCaptureVideoPreviewLayer (CRProbe)
 @end
@@ -354,7 +406,10 @@ static void installFloatingButton(void) {
 }
 - (instancetype)swz_initWithSession:(AVCaptureSession *)session {
     id obj = [self swz_initWithSession:session];
-    CRLog(@"PROBE AVCaptureVideoPreviewLayer init session=%@", session);
+    if (obj) {
+        gPreviewLayer = obj;
+        CRLog(@"PROBE AVCaptureVideoPreviewLayer init session=%@ layer=%@", session, obj);
+    }
     return obj;
 }
 @end
@@ -441,6 +496,7 @@ static void installFloatingButton(void) {
 - (void)swz_startRunning {
     gActiveSession = self;
     CRLog(@"DETECTED AVCaptureSession startRunning (session=%@)", self);
+    hideOverlay();
     [self swz_startRunning];
 }
 - (void)swz_addOutput:(AVCaptureOutput *)output {
@@ -523,7 +579,7 @@ static void installFloatingButton(void) {
 @end
 
 // ============================================================
-// FloatingButtonFollow
+// FloatingButtonFollow – keep button on top across transitions
 // ============================================================
 @interface UIViewController (FloatingButtonFollow)
 @end
@@ -554,7 +610,7 @@ static void installFloatingButton(void) {
 // Entry
 // ============================================================
 __attribute__((constructor)) static void initCameraRollPicker(void) {
-    CRLog(@"=== CameraRollPicker UNIVERSAL BUILD + PROBES loaded ===");
+    CRLog(@"=== CameraRollPicker UNIVERSAL BUILD + PREVIEW OVERLAY loaded ===");
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             installFloatingButton();
