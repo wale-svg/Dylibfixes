@@ -1,17 +1,13 @@
 // ============================================================
 // CameraRollPicker.m
 // UNIVERSAL BUILD + PREVIEW OVERLAY + MULTI-PATH CAPTURE SWAP
-// + PHOTO DELEGATE PROXY + PIXEL PROBES
+// + PHOTO DELEGATE PROXY + PIXEL PROBES + METHOD DUMP
 //
-// Adds two diagnostic probes to determine where SelfieVisionHandler
-// actually reads the final image from:
-//   1) CRPhotoCaptureProxy logs the first 4 bytes of AVCapturePhoto
-//      pixelBuffer (via respondsToSelector) before forwarding the
-//      callback to the original delegate.
-//   2) CRVideoProxy logs the first 4 bytes of every forwarded
-//      sample buffer.
-// This lets us verify whether the picked image is reaching the
-// handler through the photo object, the video pipeline, or neither.
+// Adds runtime method dumping for Persona2.SelfieVisionHandler so
+// we can identify the app-specific selector that stores the final
+// saved image. Every AVFoundation path already returns the picked
+// image (confirmed by pixel-buffer probes); the remaining issue is
+// the app's own internal frame store, which must be hooked by name.
 //
 // Compile: clang -arch arm64 -arch arm64e -shared -o CameraRollPicker.dylib \
 //   CameraRollPicker.m -framework Foundation -framework UIKit \
@@ -259,7 +255,7 @@ static void CRLogPixelBufferFirst4(CVPixelBufferRef px, const char *tag) {
 }
 
 // ============================================================
-// Video pipeline proxy (with probe)
+// Video pipeline proxy
 // ============================================================
 @interface CRVideoProxy : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, weak) id<AVCaptureVideoDataOutputSampleBufferDelegate> original;
@@ -303,7 +299,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 static CRVideoProxy *gVideoProxy = nil;
 
 // ============================================================
-// Photo delegate proxy (with probe)
+// Photo delegate proxy
 // ============================================================
 @interface CRPhotoCaptureProxy : NSObject <AVCapturePhotoCaptureDelegate>
 @property (nonatomic, weak) id<AVCapturePhotoCaptureDelegate> original;
@@ -757,10 +753,61 @@ static void installFloatingButton(void) {
 @end
 
 // ============================================================
+// METHOD DUMP for Persona2.SelfieVisionHandler and nearby classes
+// ============================================================
+static void CRDumpMethods(Class cls) {
+    if (!cls) return;
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    CRLog(@"DUMP class %s has %u instance methods", class_getName(cls), count);
+    for (unsigned int i = 0; i < count; i++) {
+        CRLog(@"DUMP METHOD %s %s", class_getName(cls), sel_getName(method_getName(methods[i])));
+    }
+    free(methods);
+    // Also dump class methods
+    Method *cms = class_copyMethodList(object_getClass(cls), &count);
+    CRLog(@"DUMP class %s has %u class methods", class_getName(cls), count);
+    for (unsigned int i = 0; i < count; i++) {
+        CRLog(@"DUMP CLASSMETHOD %s +%s", class_getName(cls), sel_getName(method_getName(cms[i])));
+    }
+    free(cms);
+}
+
+__attribute__((constructor)) static void dumpHandler(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        const char *names[] = {
+            "Persona2.SelfieVisionHandler",
+            "Persona2.PreviewView",
+        };
+        for (int i = 0; i < 2; i++) {
+            Class c = NSClassFromString([NSString stringWithUTF8String:names[i]]);
+            if (c) {
+                CRDumpMethods(c);
+            } else {
+                CRLog(@"DUMP class %s not loaded", names[i]);
+            }
+        }
+        // Enumerate every loaded class prefixed with "Persona2."
+        int numClasses = objc_getClassList(NULL, 0);
+        if (numClasses > 0) {
+            Class *classes = (Class *)malloc(sizeof(Class) * numClasses);
+            numClasses = objc_getClassList(classes, numClasses);
+            for (int i = 0; i < numClasses; i++) {
+                const char *name = class_getName(classes[i]);
+                if (name && strncmp(name, "Persona2.", 9) == 0) {
+                    CRLog(@"DUMP loaded Persona2 class: %s", name);
+                }
+            }
+            free(classes);
+        }
+    });
+}
+
+// ============================================================
 // Entry
 // ============================================================
 __attribute__((constructor)) static void initCameraRollPicker(void) {
-    CRLog(@"=== CameraRollPicker MULTI-PATH + PHOTO PROXY + PIXEL PROBES loaded ===");
+    CRLog(@"=== CameraRollPicker + METHOD DUMP loaded ===");
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             installFloatingButton();
