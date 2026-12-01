@@ -1,13 +1,13 @@
 // ============================================================
 // CameraRollPicker.m
-// UNIVERSAL BUILD + PREVIEW OVERLAY + CAPTURE SWAP
+// UNIVERSAL BUILD + PREVIEW OVERLAY + MULTI-PATH CAPTURE SWAP
 //
-// Adds AVCapturePhoto.fileDataRepresentation swizzling so that
-// when the app captures a still, the delegate receives the picked
-// image's JPEG bytes instead of the real front-camera frame.
-// The overlay continues to change what the user sees, and the
-// video proxy continues to feed the picked image into the vision
-// pipeline.
+// Hooks every AVCapturePhoto data accessor the app may use
+// (fileDataRepresentation, pixelBuffer, CGImageRepresentation,
+// previewPixelBuffer) and returns the picked image on each.
+// The replacement stays armed for the entire camera session and
+// is cleared only when the session stops running, so intermediate
+// focus/liveness captures do not consume it early.
 //
 // Compile: clang -arch arm64 -arch arm64e -shared -o CameraRollPicker.dylib \
 //   CameraRollPicker.m -framework Foundation -framework UIKit \
@@ -97,7 +97,7 @@ static UIImageView *gPreviewOverlay = nil;
 static UIButton *gFloatingButton = nil;
 static id gActivePickerDelegate = nil;
 static UIImage *gLastPickedImage = nil;
-static UIImage *gCaptureReplacement = nil;   // <-- used by AVCapturePhoto hook
+static UIImage *gCaptureReplacement = nil;   // armed for the whole camera session
 
 // ============================================================
 // Top-most view controller
@@ -247,6 +247,36 @@ static CMSampleBufferRef CRSampleBufferFromImage(UIImage *image) {
 }
 
 // ============================================================
+// Pixel-buffer factory: UIImage -> CVPixelBuffer (BGRA)
+// ============================================================
+static CVPixelBufferRef CRPixelBufferFromImage(UIImage *image) {
+    if (!image || !image.CGImage) return NULL;
+    CGImageRef cg = image.CGImage;
+    size_t w = CGImageGetWidth(cg);
+    size_t h = CGImageGetHeight(cg);
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+        (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES
+    };
+    CVPixelBufferRef px = NULL;
+    CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA,
+                        (__bridge CFDictionaryRef)attrs, &px);
+    if (!px) return NULL;
+    CVPixelBufferLockBaseAddress(px, 0);
+    void *base = CVPixelBufferGetBaseAddress(px);
+    size_t bpr = CVPixelBufferGetBytesPerRow(px);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(base, w, h, 8, bpr, cs,
+        kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+    CGColorSpaceRelease(cs);
+    CVPixelBufferUnlockBaseAddress(px, 0);
+    return px;
+}
+
+// ============================================================
 // Video pipeline proxy
 // ============================================================
 @interface CRVideoProxy : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
@@ -311,7 +341,7 @@ static UIImage *CRResize(UIImage *img, CGSize target) {
 static void deliverImage(UIImage *image) {
     if (!image) return;
     gLastPickedImage = image;
-    gCaptureReplacement = image;
+    gCaptureReplacement = image;            // armed until session stop
 
     if (gVideoProxy) {
         gVideoProxy.replacement = CRResize(image, CGSizeMake(1178, 1572));
@@ -423,7 +453,7 @@ static void installFloatingButton(void) {
 }
 
 // ============================================================
-// PROBE 1: track AVCaptureVideoPreviewLayer instances
+// PROBE: track AVCaptureVideoPreviewLayer instances
 // ============================================================
 @interface AVCaptureVideoPreviewLayer (CRProbe)
 @end
@@ -448,8 +478,7 @@ static void installFloatingButton(void) {
 @end
 
 // ============================================================
-// HOOK: AVCapturePhoto.fileDataRepresentation – swap captured
-//       still with the picked image's JPEG bytes.
+// HOOK: AVCapturePhoto data accessors – swap on every read path
 // ============================================================
 @interface AVCapturePhoto (CRSwap)
 @end
@@ -458,11 +487,28 @@ static void installFloatingButton(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         Class cls = [AVCapturePhoto class];
-        Method m1 = class_getInstanceMethod(cls, @selector(fileDataRepresentation));
-        Method m2 = class_getInstanceMethod(cls, @selector(swz_fileDataRepresentation));
-        if (m1 && m2) method_exchangeImplementations(m1, m2);
+        SEL sels[] = {
+            @selector(fileDataRepresentation),
+            @selector(pixelBuffer),
+            @selector(CGImageRepresentation),
+            @selector(previewPixelBuffer)
+        };
+        NSArray *swiz = @[
+            @"swz_fileDataRepresentation",
+            @"swz_pixelBuffer",
+            @"swz_CGImageRepresentation",
+            @"swz_previewPixelBuffer"
+        ];
+        for (NSUInteger i = 0; i < sizeof(sels)/sizeof(sels[0]); i++) {
+            SEL orig = sels[i];
+            SEL newS = NSSelectorFromString(swiz[i]);
+            Method m1 = class_getInstanceMethod(cls, orig);
+            Method m2 = class_getInstanceMethod(cls, newS);
+            if (m1 && m2) method_exchangeImplementations(m1, m2);
+        }
     });
 }
+
 - (NSData *)swz_fileDataRepresentation {
     UIImage *rep = gCaptureReplacement;
     if (rep) {
@@ -473,6 +519,42 @@ static void installFloatingButton(void) {
         }
     }
     return [self swz_fileDataRepresentation];
+}
+
+- (CVPixelBufferRef)swz_pixelBuffer {
+    UIImage *rep = gCaptureReplacement;
+    if (rep) {
+        CVPixelBufferRef px = CRPixelBufferFromImage(rep);
+        if (px) {
+            CRLog(@"PHOTO swapped pixelBuffer -> %zux%zu",
+                  CVPixelBufferGetWidth(px), CVPixelBufferGetHeight(px));
+            return px;
+        }
+    }
+    return [self swz_pixelBuffer];
+}
+
+- (CGImageRef)swz_CGImageRepresentation {
+    UIImage *rep = gCaptureReplacement;
+    if (rep && rep.CGImage) {
+        CRLog(@"PHOTO swapped CGImageRepresentation -> %zux%zu",
+              CGImageGetWidth(rep.CGImage), CGImageGetHeight(rep.CGImage));
+        return CGImageRetain(rep.CGImage);
+    }
+    return [self swz_CGImageRepresentation];
+}
+
+- (CVPixelBufferRef)swz_previewPixelBuffer {
+    UIImage *rep = gCaptureReplacement;
+    if (rep) {
+        CVPixelBufferRef px = CRPixelBufferFromImage(rep);
+        if (px) {
+            CRLog(@"PHOTO swapped previewPixelBuffer -> %zux%zu",
+                  CVPixelBufferGetWidth(px), CVPixelBufferGetHeight(px));
+            return px;
+        }
+    }
+    return [self swz_previewPixelBuffer];
 }
 @end
 
@@ -537,7 +619,7 @@ static void installFloatingButton(void) {
 @end
 
 // ============================================================
-// HOOK C: AVCaptureSession
+// HOOK C: AVCaptureSession (start/stop + addOutput)
 // ============================================================
 @interface AVCaptureSession (CameraRollHook)
 @end
@@ -550,9 +632,13 @@ static void installFloatingButton(void) {
         Method m2 = class_getInstanceMethod(cls, @selector(swz_startRunning));
         if (m1 && m2) method_exchangeImplementations(m1, m2);
 
-        Method m3 = class_getInstanceMethod(cls, @selector(addOutput:));
-        Method m4 = class_getInstanceMethod(cls, @selector(swz_addOutput:));
+        Method m3 = class_getInstanceMethod(cls, @selector(stopRunning));
+        Method m4 = class_getInstanceMethod(cls, @selector(swz_stopRunning));
         if (m3 && m4) method_exchangeImplementations(m3, m4);
+
+        Method m5 = class_getInstanceMethod(cls, @selector(addOutput:));
+        Method m6 = class_getInstanceMethod(cls, @selector(swz_addOutput:));
+        if (m5 && m6) method_exchangeImplementations(m5, m6);
     });
 }
 - (void)swz_startRunning {
@@ -560,6 +646,11 @@ static void installFloatingButton(void) {
     CRLog(@"DETECTED AVCaptureSession startRunning (session=%@)", self);
     hideOverlay();
     [self swz_startRunning];
+}
+- (void)swz_stopRunning {
+    gCaptureReplacement = nil;
+    CRLog(@"CAPTURE replacement cleared on session stop");
+    [self swz_stopRunning];
 }
 - (void)swz_addOutput:(AVCaptureOutput *)output {
     CRLog(@"DETECTED AVCaptureSession addOutput class=%@", NSStringFromClass([output class]));
@@ -672,7 +763,7 @@ static void installFloatingButton(void) {
 // Entry
 // ============================================================
 __attribute__((constructor)) static void initCameraRollPicker(void) {
-    CRLog(@"=== CameraRollPicker UNIVERSAL BUILD + OVERLAY + CAPTURE SWAP loaded ===");
+    CRLog(@"=== CameraRollPicker MULTI-PATH CAPTURE SWAP loaded ===");
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *n) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             installFloatingButton();
