@@ -1,4 +1,4 @@
-// RbxBoost v2
+// RbxBoost v3
 //  1) Caps the Metal drawable resolution (simple, works regardless of engine flags).
 //  2) Writes render-performance flags straight into RobloxLib's flag storage at runtime,
 //     which skips the client's flag allowlist (the reason ClientAppSettings.json did nothing).
@@ -15,24 +15,63 @@
 #include <unistd.h>
 
 // ---------- config ----------
-static CGFloat gScale = 0.70;  // Documents/rbx_scale.txt overrides (0.3 to 1.0; 1.0 = off)
+static CGFloat gScale = 1.0;   // OFF by default: the engine reads the drawable size as the screen size, so lowering it zooms the UI. Documents/rbx_scale.txt can override (0.3 to 1.0).
 
-// Perf-only flags this tweak is allowed to touch (all 32-bit ints in RobloxLib).
-static const char *kAllowed[] = {
-    "DebugDynamicRenderKiloPixels",        // fixed render-target pixel budget (default -1 = off)
-    "DebugAutomaticDRSAreaScaleOverrideTenths", // dynamic-resolution area scale override (default -1)
-    "DebugRUScaleOverridePercent",
-    "DebugForceMSAASamples",               // 0 = auto
-    "DebugFRMOptionalMSAALevelOverride",
-    "DebugFRMQualityLevelOverride",        // force the frame-rate-manager quality level
-    "MetalDrawableCountOverride",
-    "FRMDrawDistanceScalePercent",         // default 100
-    "DebugTextureManagerSkipMips",
-    "DebugAdditionalNumberOfMipsToSkipForNonAlbedoTextures",
-    "DebugSyntheticLodDistanceScale",      // default 700
-    "DebugRenderMeshForceLod",             // default -1
-    NULL
+// Perf-only flags this tweak is allowed to touch. type: 2 = 32-bit int, 0 = bool.
+typedef struct { const char *name; uint32_t type; } AllowedFlag;
+static const AllowedFlag kAllowed[] = {
+    // resolution / pixel budget
+    {"DebugDynamicRenderKiloPixels", 2},   // fixed render-target pixel budget (default -1 = off)
+    {"DebugAutomaticDRSAreaScaleOverrideTenths", 2}, // dynamic-resolution area scale override (default -1)
+    {"DebugRUScaleOverridePercent", 2},
+    // frame-rate manager: make the engine's auto-quality chase a frame-time target
+    {"FRMUseConstantFrameTimeTarget", 0},
+    {"FRMConstantFrameTimeTargetMs", 2},          // default 0
+    {"FRMConstantFrameTimeTargetMsStatic", 2},    // default 0
+    {"FRMUseSteppedFrameTimeTarget", 0},
+    {"FRMUseStaticTargetModes", 0},
+    {"FRMSteppedTargetFloorMs", 2},               // default 34
+    {"FRMSteppedTargetEndpointMs", 2},            // default 19
+    // graphics optimization mode (Performance / Balanced / Quality)
+    {"GraphicsOptimizationModeMVPExposureEnrollment", 0},
+    {"GraphicsOptimizationModeFRMFrameRateTarget", 2},   // default 60
+    {"GraphicsOptimizationModeMinFrameTimeTargetMs", 2}, // default 19
+    {"GraphicsOptimizationModeMaxFrameTimeTargetMs", 2}, // default 80
+    {"GraphicsOptimizationModePerformanceScalePercent", 2}, // default 100
+    {"GraphicsOptimizationModeBalancedScalePercent", 2},
+    {"GraphicsOptimizationModeQualityScalePercent", 2},
+    {"GraphicsOptimizationModePerformanceBiasPercent", 2},
+    // quality / distance / extras
+    {"DebugFRMQualityLevelOverride", 2},
+    {"DebugForceMSAASamples", 2},                 // 0 = auto
+    {"DebugFRMOptionalMSAALevelOverride", 2},
+    {"FRMDrawDistanceScalePercent", 2},           // default 100
+    {"FRMFinalDistanceMaxStuds", 2},              // default 9999999
+    {"FRMMaxGrassDistance", 2},                   // default 290
+    {"FRMMinGrassDistance", 2},                   // default 100
+    {"FRMUseParticleCountBudget", 0},
+    {"FRMParticleBudgetMaxLerp", 2},              // default 8000
+    {"FRMParticleBudgetMinLerp", 2},              // default 400
+    {"FRMDisableCloudsAtLowQL", 0},
+    {"RenderConstantFogAtLowQL", 0},
+    {"DebugTextureManagerSkipMips", 2},
+    {"DebugAdditionalNumberOfMipsToSkipForNonAlbedoTextures", 2},
+    {"DebugSyntheticLodDistanceScale", 2},        // default 700
+    {"DebugRenderMeshForceLod", 2},               // default -1
+    {"MetalDrawableCountOverride", 2},
+    // hitch / dip reducers
+    {"GraphicsMetalNoShaderRelease", 0},          // keep compiled shaders alive instead of releasing them
+    {"GraphicsMetalMTShaderLoading", 0},          // compile shaders on worker threads (default off)
+    {"GraphicsMetalMTShaderLoadingThreadCount", 2}, // default 8
+    {"RenderTextureProcessingBudgetMilliseconds", 2}, // per-frame texture upload budget, default 4
+    {"PerformanceControlComputePrimaryCapTargetFps", 0}, // keep any battery/thermal FPS cap off
+    // texture cache ("orphan" = textures kept in memory after they stop being used)
+    {"RenderTextureOrphanBudgetMB", 2},           // default 64
+    {"RenderTextureOrphanMaxBudgetMB", 2},        // default 64
+    {"DebugDisplayFPS", 0},                       // on-screen FPS counter
+    {NULL, 0}
 };
+static BOOL gMetalHUD = NO;  // set by the line "MetalHUD=1" in rbx_flags.txt
 
 // Layout decoded from the ls_rbx_fflags section of RobloxLib 2.748.x (arm64).
 typedef struct {
@@ -54,9 +93,9 @@ static void swizzle(Class c, SEL orig, SEL repl) {
     if (a && b) method_exchangeImplementations(a, b);
 }
 
-static BOOL isAllowed(NSString *n) {
-    for (int i = 0; kAllowed[i]; i++) if (strcmp(kAllowed[i], n.UTF8String) == 0) return YES;
-    return NO;
+static const AllowedFlag *allowedFlag(NSString *n) {
+    for (int i = 0; kAllowed[i].name; i++) if (strcmp(kAllowed[i].name, n.UTF8String) == 0) return &kAllowed[i];
+    return NULL;
 }
 
 // Documents/rbx_flags.txt, one per line:  FlagName=123   (# starts a comment)
@@ -71,7 +110,8 @@ static NSDictionary<NSString *, NSNumber *> *readWanted(NSMutableArray *problems
         if (kv.count != 2) { [problems addObject:[@"bad line: " stringByAppendingString:line]]; continue; }
         NSString *k = [kv[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         NSString *v = [kv[1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        if (!isAllowed(k)) { [problems addObject:[@"not in allowed list: " stringByAppendingString:k]]; continue; }
+        if ([k isEqualToString:@"MetalHUD"]) { gMetalHUD = (v.intValue != 0); continue; }
+        if (!allowedFlag(k)) { [problems addObject:[@"not in allowed list: " stringByAppendingString:k]]; continue; }
         out[k] = @(v.intValue);
     }
     return out;
@@ -103,7 +143,9 @@ static void applyFlags(NSMutableDictionary<NSString *, NSNumber *> *lastApplied,
 
     NSMutableArray *problems = [NSMutableArray array];
     NSDictionary *wanted = readWanted(problems);
-    for (NSString *p in problems) logLine(p);
+    static NSMutableSet *seenProblems;
+    if (!seenProblems) seenProblems = [NSMutableSet set];
+    for (NSString *p in problems) if (![seenProblems containsObject:p]) { [seenProblems addObject:p]; logLine(p); }
     if (!wanted.count) return;
 
     unsigned long size = 0;
@@ -115,21 +157,27 @@ static void applyFlags(NSMutableDictionary<NSString *, NSNumber *> *lastApplied,
     for (size_t i = 0; i < n; i++) {
         const RbxFlagReg *r = tbl[i];
         if (!r || !r->name || r->nameLen == 0 || r->nameLen > 96 || !r->storage) continue;
-        if (r->type != 2) continue; // int32 flags only
         NSString *nm = [[NSString alloc] initWithBytes:r->name length:r->nameLen encoding:NSASCIIStringEncoding];
         NSNumber *want = wanted[nm];
         if (!want) continue;
+        const AllowedFlag *af = allowedFlag(nm);
+        if (!af || r->type != af->type) continue;   // only write when the engine's type matches ours
         [found addObject:nm];
-        volatile int32_t *p = (volatile int32_t *)r->storage;
-        int32_t before = *p;
-        *p = (int32_t)want.intValue;
+        int32_t before, after;
+        if (af->type == 0) {
+            volatile uint8_t *p = (volatile uint8_t *)r->storage;
+            before = *p; *p = want.intValue ? 1 : 0; after = *p;
+        } else {
+            volatile int32_t *p = (volatile int32_t *)r->storage;
+            before = *p; *p = (int32_t)want.intValue; after = *p;
+        }
         if (![lastApplied[nm] isEqualToNumber:want]) {
-            logLine([NSString stringWithFormat:@"%@: %d -> %d (kind=%u)", nm, before, want.intValue, r->kind]);
+            logLine([NSString stringWithFormat:@"%@: %d -> %d (%s, kind=%u)", nm, before, after, af->type ? "int" : "bool", r->kind]);
             lastApplied[nm] = want;
         }
     }
     for (NSString *k in wanted) if (![found containsObject:k] && !lastApplied[k]) {
-        logLine([@"flag not found as int32: " stringByAppendingString:k]);
+        logLine([@"flag not found (or type mismatch): " stringByAppendingString:k]);
         lastApplied[k] = @(-999999);
     }
 }
@@ -147,6 +195,11 @@ static void applyFlags(NSMutableDictionary<NSString *, NSNumber *> *lastApplied,
         size.height = MIN(size.height, maxH);
     }
     [self rbx_setDrawableSize:size];
+    if (gMetalHUD) { // Metal performance HUD (iOS 16+); looked up at runtime so it can't break the build
+        SEL sel = NSSelectorFromString(@"setDeveloperHUDProperties:");
+        if ([self respondsToSelector:sel])
+            [self performSelector:sel withObject:@{@"mode": @"default"}];
+    }
 }
 @end
 
