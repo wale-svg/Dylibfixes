@@ -197,7 +197,7 @@ static id<MTLBinaryArchive> gArchive;
 static dispatch_queue_t gCacheQ;
 static NSURL *gCacheURL;
 static BOOL gCacheDirty;
-static int gCacheHit, gCacheMiss;
+static int gCacheHit, gCacheMiss, gAddOK, gAddFail;
 static IMP gOrig1, gOrig2, gOrig3, gOrig4;
 static SEL gSel1, gSel2, gSel3, gSel4;
 static dispatch_source_t gSaveTimer;
@@ -259,7 +259,12 @@ static void saveArchive(void) { // runs on gCacheQ
 static void enqueueAdd(MTLRenderPipelineDescriptor *d) {
     dispatch_async(gCacheQ, ^{
         NSError *e = nil;
-        if (gArchive && [gArchive addRenderPipelineFunctionsWithDescriptor:d error:&e]) gCacheDirty = YES;
+        if (gArchive && [gArchive addRenderPipelineFunctionsWithDescriptor:d error:&e]) {
+            gCacheDirty = YES; gAddOK++;
+        } else {
+            gAddFail++;
+            if (gAddFail <= 5) logLine([@"shader cache add failed: " stringByAppendingString:e.localizedDescription ?: @"unknown"]);
+        }
     });
 }
 
@@ -358,7 +363,15 @@ static void installShaderCache(void) {
     // Save to disk every 45 s (only if something new was added) and when the app goes to the background.
     gSaveTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gCacheQ);
     dispatch_source_set_timer(gSaveTimer, dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), 45 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
-    dispatch_source_set_event_handler(gSaveTimer, ^{ saveArchive(); });
+    dispatch_source_set_event_handler(gSaveTimer, ^{
+        static int lastH = -1, lastM = -1, lastOK = -1, lastF = -1;
+        if (gCacheHit != lastH || gCacheMiss != lastM || gAddOK != lastOK || gAddFail != lastF) {
+            lastH = gCacheHit; lastM = gCacheMiss; lastOK = gAddOK; lastF = gAddFail;
+            logLine([NSString stringWithFormat:@"shader cache status: hits %d, misses %d, added %d, add failures %d",
+                     gCacheHit, gCacheMiss, gAddOK, gAddFail]);
+        }
+        saveArchive();
+    });
     dispatch_resume(gSaveTimer);
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
         usingBlock:^(NSNotification *n) {
