@@ -1,4 +1,4 @@
-// RbxBoost v3
+// RbxBoost v4
 //  1) Caps the Metal drawable resolution (simple, works regardless of engine flags).
 //  2) Writes render-performance flags straight into RobloxLib's flag storage at runtime,
 //     which skips the client's flag allowlist (the reason ClientAppSettings.json did nothing).
@@ -111,6 +111,7 @@ static NSDictionary<NSString *, NSNumber *> *readWanted(NSMutableArray *problems
         NSString *k = [kv[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         NSString *v = [kv[1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         if ([k isEqualToString:@"MetalHUD"]) { gMetalHUD = (v.intValue != 0); continue; }
+        if ([k isEqualToString:@"ShaderCache"]) continue; // handled once at launch
         if (!allowedFlag(k)) { [problems addObject:[@"not in allowed list: " stringByAppendingString:k]]; continue; }
         out[k] = @(v.intValue);
     }
@@ -182,6 +183,194 @@ static void applyFlags(NSMutableDictionary<NSString *, NSNumber *> *lastApplied,
     }
 }
 
+// ---------- Persistent shader cache (MTLBinaryArchive) ----------
+// Saves compiled GPU pipelines to Documents/rbx_shadercache.metalarchive so later sessions skip compiling.
+// Enabled by the line "ShaderCache=1" in rbx_flags.txt (read once at launch). Delete the archive file to reset.
+// How: each render-pipeline creation first tries the archive with FailOnBinaryArchiveMiss (a hit is fast, a miss
+// fails fast), then falls back to the engine's normal path and adds the result to the archive in the background.
+typedef id (*RbxOrig1)(id, SEL, MTLRenderPipelineDescriptor *, NSError **);
+typedef id (*RbxOrig2)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLAutoreleasedRenderPipelineReflection *, NSError **);
+typedef void (*RbxOrig3)(id, SEL, MTLRenderPipelineDescriptor *, MTLNewRenderPipelineStateCompletionHandler);
+typedef void (*RbxOrig4)(id, SEL, MTLRenderPipelineDescriptor *, MTLPipelineOption, MTLNewRenderPipelineStateWithReflectionCompletionHandler);
+
+static id<MTLBinaryArchive> gArchive;
+static dispatch_queue_t gCacheQ;
+static NSURL *gCacheURL;
+static BOOL gCacheDirty;
+static int gCacheHit, gCacheMiss;
+static IMP gOrig1, gOrig2, gOrig3, gOrig4;
+static SEL gSel1, gSel2, gSel3, gSel4;
+static dispatch_source_t gSaveTimer;
+
+static BOOL fileWantsShaderCache(void) {
+    NSString *s = [NSString stringWithContentsOfFile:docsPath(@"rbx_flags.txt") encoding:NSUTF8StringEncoding error:nil];
+    for (NSString *raw in [s componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSString *line = [[raw componentsSeparatedByString:@"#"].firstObject
+                          stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if ([line isEqualToString:@"ShaderCache=1"]) return YES;
+    }
+    return NO;
+}
+
+static void ensureArchive(id<MTLDevice> dev) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        MTLBinaryArchiveDescriptor *d = [[MTLBinaryArchiveDescriptor alloc] init];
+        NSError *e = nil;
+        id<MTLBinaryArchive> a = nil;
+        if ([fm fileExistsAtPath:gCacheURL.path]) {
+            d.url = gCacheURL;
+            a = [dev newBinaryArchiveWithDescriptor:d error:&e];
+            if (!a) {
+                logLine([@"shader cache load failed, starting fresh: " stringByAppendingString:e.localizedDescription ?: @"?"]);
+                [fm removeItemAtURL:gCacheURL error:nil];
+            }
+        }
+        if (!a) {
+            e = nil;
+            d.url = nil;
+            a = [dev newBinaryArchiveWithDescriptor:d error:&e];
+        }
+        gArchive = a;
+        logLine(a ? @"shader cache ready" : [@"shader cache unavailable: " stringByAppendingString:e.localizedDescription ?: @"?"]);
+    });
+}
+
+static void saveArchive(void) { // runs on gCacheQ
+    if (!gArchive || !gCacheDirty) return;
+    gCacheDirty = NO;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *tmp = [gCacheURL URLByAppendingPathExtension:@"tmp"];
+    [fm removeItemAtURL:tmp error:nil];
+    NSError *e = nil;
+    if ([gArchive serializeToURL:tmp error:&e]) {
+        [fm removeItemAtURL:gCacheURL error:nil];
+        [fm moveItemAtURL:tmp toURL:gCacheURL error:&e];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:gCacheURL.path error:nil];
+        logLine([NSString stringWithFormat:@"shader cache saved: %llu bytes, hits %d, misses %d",
+                 [attrs[NSFileSize] unsignedLongLongValue], gCacheHit, gCacheMiss]);
+    } else {
+        logLine([@"shader cache save failed: " stringByAppendingString:e.localizedDescription ?: @"?"]);
+        gCacheDirty = YES;
+    }
+}
+
+static void enqueueAdd(MTLRenderPipelineDescriptor *d) {
+    dispatch_async(gCacheQ, ^{
+        NSError *e = nil;
+        if (gArchive && [gArchive addRenderPipelineFunctionsWithDescriptor:d error:&e]) gCacheDirty = YES;
+    });
+}
+
+static MTLRenderPipelineDescriptor *withArchive(MTLRenderPipelineDescriptor *desc) {
+    MTLRenderPipelineDescriptor *d2 = [desc copy];
+    d2.binaryArchives = @[gArchive];
+    return d2;
+}
+
+static void hookMethod(Class c, SEL s, id block, IMP *origOut) {
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) { logLine([@"shader cache: method missing: " stringByAppendingString:NSStringFromSelector(s)]); return; }
+    *origOut = method_getImplementation(m);
+    class_replaceMethod(c, s, imp_implementationWithBlock(block), method_getTypeEncoding(m));
+}
+
+static void installShaderCache(void) {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) { logLine(@"shader cache: no Metal device"); return; }
+    Class c = object_getClass(dev);
+    gCacheURL = [NSURL fileURLWithPath:docsPath(@"rbx_shadercache.metalarchive")];
+    gCacheQ = dispatch_queue_create("rbxboost.shadercache", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0));
+
+    gSel1 = @selector(newRenderPipelineStateWithDescriptor:error:);
+    gSel2 = @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:);
+    gSel3 = @selector(newRenderPipelineStateWithDescriptor:completionHandler:);
+    gSel4 = @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:);
+    // grab all originals first, then replace
+    Method m1 = class_getInstanceMethod(c, gSel1), m2 = class_getInstanceMethod(c, gSel2);
+    Method m3 = class_getInstanceMethod(c, gSel3), m4 = class_getInstanceMethod(c, gSel4);
+    if (!m1 || !m2 || !m3 || !m4) { logLine(@"shader cache: device class lacks expected methods, not installing"); return; }
+    gOrig1 = method_getImplementation(m1); gOrig2 = method_getImplementation(m2);
+    gOrig3 = method_getImplementation(m3); gOrig4 = method_getImplementation(m4);
+
+    IMP dummy = NULL;
+    hookMethod(c, gSel1, ^id(id self_, MTLRenderPipelineDescriptor *desc, NSError **err) {
+        ensureArchive(self_);
+        if (!gArchive) return ((RbxOrig1)gOrig1)(self_, gSel1, desc, err);
+        MTLRenderPipelineDescriptor *d2 = withArchive(desc);
+        NSError *e1 = nil;
+        id ps = ((RbxOrig2)gOrig2)(self_, gSel2, d2, MTLPipelineOptionFailOnBinaryArchiveMiss, NULL, &e1);
+        if (ps) { __atomic_add_fetch(&gCacheHit, 1, __ATOMIC_RELAXED); if (err) *err = nil; return ps; }
+        __atomic_add_fetch(&gCacheMiss, 1, __ATOMIC_RELAXED);
+        ps = ((RbxOrig1)gOrig1)(self_, gSel1, d2, err);
+        if (ps) enqueueAdd(d2);
+        return ps;
+    }, &dummy);
+
+    hookMethod(c, gSel2, ^id(id self_, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opt,
+                             MTLAutoreleasedRenderPipelineReflection *refl, NSError **err) {
+        ensureArchive(self_);
+        if (!gArchive) return ((RbxOrig2)gOrig2)(self_, gSel2, desc, opt, refl, err);
+        MTLRenderPipelineDescriptor *d2 = withArchive(desc);
+        NSError *e1 = nil;
+        id ps = ((RbxOrig2)gOrig2)(self_, gSel2, d2, opt | MTLPipelineOptionFailOnBinaryArchiveMiss, refl, &e1);
+        if (ps) { __atomic_add_fetch(&gCacheHit, 1, __ATOMIC_RELAXED); if (err) *err = nil; return ps; }
+        __atomic_add_fetch(&gCacheMiss, 1, __ATOMIC_RELAXED);
+        ps = ((RbxOrig2)gOrig2)(self_, gSel2, d2, opt, refl, err);
+        if (ps) enqueueAdd(d2);
+        return ps;
+    }, &dummy);
+
+    hookMethod(c, gSel3, ^void(id self_, MTLRenderPipelineDescriptor *desc, MTLNewRenderPipelineStateCompletionHandler h) {
+        ensureArchive(self_);
+        if (!gArchive) { ((RbxOrig3)gOrig3)(self_, gSel3, desc, h); return; }
+        MTLRenderPipelineDescriptor *d2 = withArchive(desc);
+        MTLNewRenderPipelineStateWithReflectionCompletionHandler tryH =
+            ^(id<MTLRenderPipelineState> ps, MTLRenderPipelineReflection *r, NSError *e) {
+                if (ps) { __atomic_add_fetch(&gCacheHit, 1, __ATOMIC_RELAXED); h(ps, nil); return; }
+                __atomic_add_fetch(&gCacheMiss, 1, __ATOMIC_RELAXED);
+                ((RbxOrig3)gOrig3)(self_, gSel3, d2, ^(id<MTLRenderPipelineState> ps2, NSError *e2) {
+                    if (ps2) enqueueAdd(d2);
+                    h(ps2, e2);
+                });
+            };
+        ((RbxOrig4)gOrig4)(self_, gSel4, d2, MTLPipelineOptionFailOnBinaryArchiveMiss, tryH);
+    }, &dummy);
+
+    hookMethod(c, gSel4, ^void(id self_, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opt,
+                               MTLNewRenderPipelineStateWithReflectionCompletionHandler h) {
+        ensureArchive(self_);
+        if (!gArchive) { ((RbxOrig4)gOrig4)(self_, gSel4, desc, opt, h); return; }
+        MTLRenderPipelineDescriptor *d2 = withArchive(desc);
+        MTLNewRenderPipelineStateWithReflectionCompletionHandler tryH =
+            ^(id<MTLRenderPipelineState> ps, MTLRenderPipelineReflection *r, NSError *e) {
+                if (ps) { __atomic_add_fetch(&gCacheHit, 1, __ATOMIC_RELAXED); h(ps, r, nil); return; }
+                __atomic_add_fetch(&gCacheMiss, 1, __ATOMIC_RELAXED);
+                ((RbxOrig4)gOrig4)(self_, gSel4, d2, opt, ^(id<MTLRenderPipelineState> ps2, MTLRenderPipelineReflection *r2, NSError *e2) {
+                    if (ps2) enqueueAdd(d2);
+                    h(ps2, r2, e2);
+                });
+            };
+        ((RbxOrig4)gOrig4)(self_, gSel4, d2, opt | MTLPipelineOptionFailOnBinaryArchiveMiss, tryH);
+    }, &dummy);
+
+    // Save to disk every 45 s (only if something new was added) and when the app goes to the background.
+    gSaveTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gCacheQ);
+    dispatch_source_set_timer(gSaveTimer, dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), 45 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(gSaveTimer, ^{ saveArchive(); });
+    dispatch_resume(gSaveTimer);
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
+        usingBlock:^(NSNotification *n) {
+            __block UIBackgroundTaskIdentifier bg = [UIApplication.sharedApplication beginBackgroundTaskWithExpirationHandler:^{}];
+            dispatch_async(gCacheQ, ^{
+                saveArchive();
+                if (bg != UIBackgroundTaskInvalid) [UIApplication.sharedApplication endBackgroundTask:bg];
+            });
+        }];
+    logLine(@"shader cache hooks installed");
+}
+
 // ---------- Metal resolution cap ----------
 @interface CAMetalLayer (RbxBoost) @end
 @implementation CAMetalLayer (RbxBoost)
@@ -212,6 +401,7 @@ static void rbxboost_init(void) {
 
     [@"" writeToFile:docsPath(@"rbxboost_log.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
     logLine([NSString stringWithFormat:@"loaded, scale=%.2f", gScale]);
+    if (fileWantsShaderCache()) installShaderCache();
 
     // Re-apply for the life of the app: the engine and the flag reloader can reset values,
     // and re-reading the file means edits take effect without reinstalling.
