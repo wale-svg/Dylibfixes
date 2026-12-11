@@ -1,97 +1,47 @@
-# ============================================================
-# .github/workflows/build.yml
-# Builds CameraRollPicker.dylib on GitHub Actions (macOS arm64)
-# and produces a downloadable artifact.
-# ============================================================
-
-name: Build CameraRollPicker dylib
-
+# Place at .github/workflows/build.yml. Run manually from the Actions tab.
+name: Build RbxBoost
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
-
+    inputs:
+      ipa_url:
+        description: "Optional direct URL to a decrypted Roblox .ipa to inject into"
+        required: false
+        default: ""
 jobs:
   build:
-    runs-on: macos-15
-
+    runs-on: macos-14
     steps:
-      # 1. Checkout repository
-      - name: Checkout source
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # 2. Verify toolchain and source
-      - name: Verify toolchain and source
+      - name: Build dylib
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-path
-          clang --version
-          ls -la CameraRollPicker.m
-          test -f CameraRollPicker.m || (echo "Missing CameraRollPicker.m" && exit 1)
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=14.0 \
+            -dynamiclib -fobjc-arc -O2 \
+            -framework Foundation -framework UIKit -framework QuartzCore -framework Metal \
+            -install_name @rpath/RbxBoost.dylib \
+            -o RbxBoost.dylib Tweak.m
+          codesign -f -s - RbxBoost.dylib
+          file RbxBoost.dylib
 
-      # 3. Compile arm64 slice
-      - name: Compile arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RbxBoost-dylib
+          path: RbxBoost.dylib
+
+      - name: Inject into IPA (optional)
+        if: ${{ inputs.ipa_url != '' }}
         run: |
-          SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)
-          clang -arch arm64 \
-            -isysroot "$SDKROOT" \
-            -miphoneos-version-min=14.0 \
-            -shared -o CameraRollPicker_arm64.dylib \
-            CameraRollPicker.m \
-            -framework Foundation \
-            -framework UIKit \
-            -framework PhotosUI \
-            -framework AVFoundation \
-            -framework WebKit \
-            -framework UniformTypeIdentifiers \
-            -framework CoreGraphics \
-            -framework CoreMedia \
-            -framework CoreVideo \
-            -fobjc-arc
+          pip3 install --break-system-packages https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          curl -L -o Roblox.ipa "${{ inputs.ipa_url }}"
+          if [ "$(cat patches.json | tr -d '[:space:]')" != "[]" ]; then
+            python3 patch_binary.py Roblox.ipa Roblox-patched.ipa patches.json
+            mv Roblox-patched.ipa Roblox.ipa
+          fi
+          cyan -i Roblox.ipa -o Roblox-RbxBoost.ipa -f RbxBoost.dylib
 
-      # 4. Compile arm64e slice
-      - name: Compile arm64e
-        run: |
-          SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)
-          clang -arch arm64e \
-            -isysroot "$SDKROOT" \
-            -miphoneos-version-min=14.0 \
-            -shared -o CameraRollPicker_arm64e.dylib \
-            CameraRollPicker.m \
-            -framework Foundation \
-            -framework UIKit \
-            -framework PhotosUI \
-            -framework AVFoundation \
-            -framework WebKit \
-            -framework UniformTypeIdentifiers \
-            -framework CoreGraphics \
-            -framework CoreMedia \
-            -framework CoreVideo \
-            -fobjc-arc
-
-      # 5. Merge into universal (fat) dylib
-      - name: Create universal dylib
-        run: |
-          lipo -create \
-            CameraRollPicker_arm64.dylib \
-            CameraRollPicker_arm64e.dylib \
-            -output CameraRollPicker.dylib
-          lipo -info CameraRollPicker.dylib
-          file CameraRollPicker.dylib
-
-      # 6. Ad-hoc codesign
-      - name: Ad-hoc codesign
-        run: |
-          codesign --force --sign - CameraRollPicker.dylib || echo "codesign skipped"
-          codesign -dv CameraRollPicker.dylib 2>&1 || true
-
-      # 7. Upload artifact
-      - name: Upload dylib artifact
+      - name: Upload injected IPA
+        if: ${{ inputs.ipa_url != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: CameraRollPicker-dylib
-          path: |
-            CameraRollPicker.dylib
-            CameraRollPicker_arm64.dylib
-            CameraRollPicker_arm64e.dylib
-          retention-days: 30
+          name: Roblox-RbxBoost-ipa
+          path: Roblox-RbxBoost.ipa
